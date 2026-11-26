@@ -56,20 +56,34 @@ Then start the client in the other terminal:
 ./build-usrsctp/freeDiameterd/freeDiameterd -c doc/localhost/client.conf
 ```
 
-## Peer connection test
+## Request/answer test (`test_app`)
 
-The repository also includes `server-peercnx.conf` and the server-side
-`test_peercnx` extension configuration in `server-test_peercnx.conf`. Enable the
-extension when configuring the build:
+`client.conf` and `server.conf` both load `test_app` (see
+`client-test_app.conf`/`server-test_app.conf`), freeDiameter's built-in
+"ping"-like test application: the client builds and sends a real Diameter
+request (`Test-Request`, with a random `Test-AVP` value and a session) over
+the usrsctp association, and the server echoes it back as a `Test-Answer`
+with `Result-Code = DIAMETER_SUCCESS`. This is the simplest way to confirm a
+full Diameter request/answer exchange actually works over usrsctp, not just
+that the SCTP association comes up.
+
+With both daemons from "Start the peers" above running, trigger one request
+from the client by sending it `SIGUSR1` (the client builds the message and
+sends it from its signal handler, see `extensions/test_app/ta_cli.c`):
 
 ```sh
-cmake -S . -B build-usrsctp -DUSE_USRSCTP=ON -DBUILD_TEST_PEERCNX=ON
-cmake --build build-usrsctp -j
+kill -SIGUSR1 <client-freeDiameterd-pid>
 ```
 
-The `test_peercnx` extension can check that a peer reaches the open state and
-exchange test requests and answers. Its configuration format is described in
-the comments in `extensions/test_peercnx/tpc_conf.y`. The localhost directory
-currently provides the server configuration; use a matching client configuration
-with `Identity = "client.localhost"`, the client ports above, and the client
-mode of `test_peercnx` to run the paired check.
+The client's stderr shows `SEND <hex> to 'localhost' (-)`, and shortly after,
+`RECV <hex> (Ok) Status: 2001 From 'server.localhost' ('localhost') in
+<seconds> sec` — confirming the request went out and the matching answer came
+back on the same usrsctp association. The server's stderr shows `ECHO
+Test-Request received from 'client.localhost', replying...`. Both daemons also
+log periodic statistics (sent/received/echoed counts) via `test_app`'s
+background stats thread.
+
+Note: the configuration parser used here was previously documented as also
+supporting a separate `test_peercnx` extension; that extension does not exist
+in this repository (no sources, not registered in `extensions/CMakeLists.txt`),
+so that section has been replaced with the working `test_app` flow above.

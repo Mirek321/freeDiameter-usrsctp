@@ -45,7 +45,13 @@ The `manage.sh` helper performs the same configure, build, and test steps:
 ./manage.sh build kernel
 ./manage.sh build usrsctp
 ./manage.sh rebuild all
+./manage.sh test usrsctp
+./manage.sh integration usrsctp
 ```
+
+`test` runs the unit CTests; `integration` runs the usrsctp daemon integration
+suite. Pass an optional CTest name to `test`, or a stress request count to
+`integration` (for example, `./manage.sh integration usrsctp 1000`).
 
 The userspace SCTP backend uses raw SCTP sockets, which may require permission
 to open raw sockets (typically `CAP_NET_RAW`). See

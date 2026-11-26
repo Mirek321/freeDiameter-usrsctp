@@ -33,6 +33,15 @@ SET(TEST_LIST
 	testcnx_binary_msg_usrsctp
 	testcnx_echo_msg_usrsctp
 	testcnx_multiple_msg_usrsctp
+	testcnx_disconnect_usrsctp
+	testcnx_destroy_callback_usrsctp
+	testcnx_repeat_usrsctp
+	testcnx_invalid_input_usrsctp
+	testcnx_close_receiving_usrsctp
+	testcnx_streams_usrsctp
+	testcnx_send_accept_close_usrsctp
+	testcnx_fragments_usrsctp
+	testcnx_associations_usrsctp
 	testloadext
 )
 
@@ -45,6 +54,10 @@ ADD_DEFINITIONS(-DBUILD_DIR="${CMAKE_BINARY_DIR}")
 INCLUDE_DIRECTORIES( "../libfdproto" )
 INCLUDE_DIRECTORIES( "../libfdcore" )
 INCLUDE_DIRECTORIES(${LFDCORE_INCLUDES})
+# testcnx_usrsctp.h includes libfdcore/sctp_usrsctp.c to reach the backend internals
+IF(USE_USRSCTP)
+	INCLUDE_DIRECTORIES( "${CMAKE_SOURCE_DIR}/usrsctp/usrsctplib" )
+ENDIF(USE_USRSCTP)
 
 
 SET(testcnx_ADDITIONAL_LIB  ${CLOCK_GETTIME_LIBS})
@@ -113,6 +126,47 @@ FOREACH( TEST ${TEST_LIST} )
    TARGET_LINK_LIBRARIES(${TEST} libfdproto libfdcore ${GNUTLS_LIBRARIES} ${GCRYPT_LIBRARY} ${${TEST}_ADDITIONAL_LIB})
    ADD_TEST(${TEST} ${EXECUTABLE_OUTPUT_PATH}/${TEST} ${TEST_ARGUMENTS})
 ENDFOREACH( TEST )
+
+# End-to-end usrsctp tests spawn local freeDiameter daemons and require the
+# host's usrsctp raw-IP setup to be usable. Keep them opt-in for regular builds.
+OPTION(FD_USRSCTP_INTEGRATION_TESTS "Register local usrsctp daemon integration tests with CTest" OFF)
+SET(FD_USRSCTP_STRESS_COUNT "100" CACHE STRING "Number of request/answer pairs in the CTest usrsctp stress test")
+IF(USE_USRSCTP AND FD_USRSCTP_INTEGRATION_TESTS)
+	SET(FD_INTEGRATION_DIR "${CMAKE_SOURCE_DIR}/tests/integration")
+	ADD_TEST(NAME usrsctp_integration_basic
+		COMMAND bash "${FD_INTEGRATION_DIR}/test-basic.sh")
+	ADD_TEST(NAME usrsctp_integration_stress
+		COMMAND bash "${FD_INTEGRATION_DIR}/test-stress.sh" "${FD_USRSCTP_STRESS_COUNT}")
+	ADD_TEST(NAME usrsctp_integration_reconnect
+		COMMAND bash "${FD_INTEGRATION_DIR}/test-reconnect.sh")
+	ADD_TEST(NAME usrsctp_integration_fragmentation
+		COMMAND bash "${FD_INTEGRATION_DIR}/test-fragmentation.sh")
+	ADD_TEST(NAME usrsctp_integration_concurrent
+		COMMAND bash "${FD_INTEGRATION_DIR}/test-concurrent.sh")
+	SET_PROPERTY(TEST usrsctp_integration_basic usrsctp_integration_stress
+		usrsctp_integration_reconnect usrsctp_integration_fragmentation
+		usrsctp_integration_concurrent PROPERTY RUN_SERIAL TRUE)
+	SET_PROPERTY(TEST usrsctp_integration_basic usrsctp_integration_stress
+		usrsctp_integration_reconnect usrsctp_integration_fragmentation
+		usrsctp_integration_concurrent PROPERTY TIMEOUT 900)
+	SET_PROPERTY(TEST usrsctp_integration_basic usrsctp_integration_stress
+		usrsctp_integration_reconnect usrsctp_integration_fragmentation
+		usrsctp_integration_concurrent PROPERTY WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+	SET_PROPERTY(TEST usrsctp_integration_basic usrsctp_integration_stress
+		usrsctp_integration_reconnect usrsctp_integration_fragmentation
+		usrsctp_integration_concurrent PROPERTY ENVIRONMENT "FD_BUILD_DIR=${CMAKE_BINARY_DIR}")
+ENDIF()
+
+# The whitebox usrsctp tests include libfdcore/sctp_usrsctp.c (see testcnx_usrsctp.h), so the
+# executable defines fd_usrsctp_ops a second time and interposes libfdcore's copy. Do not let
+# AddressSanitizer instrument the executable's globals, or it aborts with an odr-violation.
+IF(USE_USRSCTP AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+	FOREACH( T ${TEST_LIST} )
+		IF(T MATCHES "^testcnx_.*_usrsctp$")
+			TARGET_COMPILE_OPTIONS(${T} PRIVATE --param=asan-globals=0)
+		ENDIF()
+	ENDFOREACH( T )
+ENDIF()
 
 
 #############################

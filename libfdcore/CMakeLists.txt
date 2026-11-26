@@ -69,6 +69,10 @@ INCLUDE_DIRECTORIES(${CMAKE_CURRENT_SOURCE_DIR})
 # Build the executable
 ADD_LIBRARY(libfdcore SHARED ${FDCORE_SRC} ${FDCORE_GEN_SRC})
 ADD_DEPENDENCIES(libfdcore version_information)
+IF(USE_USRSCTP)
+	# Expose the bundled usrsctp stack diagnostic controls to the adapter.
+	TARGET_COMPILE_DEFINITIONS(libfdcore PRIVATE SCTP_DEBUG)
+ENDIF(USE_USRSCTP)
 
 # Avoid the liblib name, and set the version
 SET_TARGET_PROPERTIES(libfdcore PROPERTIES 

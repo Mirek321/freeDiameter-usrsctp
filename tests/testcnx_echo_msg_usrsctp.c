@@ -6,7 +6,7 @@
 
 #include <cnxctx.h>
 
-#define TEST_SCTP_PORT		3869
+#define TEST_SCTP_PORT		3883
 #define TEST_MESSAGE		"Hello, world!"
 
 static struct fd_list endpoints = FD_LIST_INITIALIZER(endpoints);

@@ -6,7 +6,7 @@
 
 #include <cnxctx.h>
 
-#define TEST_SCTP_PORT		3869
+#define TEST_SCTP_PORT		3882
 #define TEST_MESSAGE_COUNT	3
 #define TEST_MESSAGE		"Hello, world!"
 static struct fd_list endpoints = FD_LIST_INITIALIZER(endpoints);
@@ -79,8 +79,8 @@ int main(int argc, char *argv[])
 	LOG_N("[testcnx_sctp] client: association established");
 
 	LOG_N("[testcnx_sctp] transport: starting clear-text receivers");
-	CHECK(0, fd_cnx_start_clear(server, 0));
-	CHECK(0, fd_cnx_start_clear(client, 0));
+	CHECK(0, fd_cnx_start_clear(server, 1));
+	CHECK(0, fd_cnx_start_clear(client, 1));
 	for (i = 0; i < TEST_MESSAGE_COUNT; i++) {
 		LOG_N("[testcnx_sctp] sending binary message %zu/%u", i + 1, TEST_MESSAGE_COUNT);
 		CHECK(0, fd_cnx_send(client, (unsigned char *)TEST_MESSAGE, sizeof(TEST_MESSAGE)));

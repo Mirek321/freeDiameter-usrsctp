@@ -4,6 +4,7 @@
 #include <usrsctp.h>
 #include <stdint.h>
 #include <limits.h>
+#include <stdarg.h>
 
 #define FD_USRSCTP_MAX_MESSAGE 65535
 
@@ -119,6 +120,68 @@ static void fd_usrsctp_cbctx_release(struct fd_usrsctp_cbctx *ctx)
 	pthread_mutex_unlock(&ctx->lock);
 }
 
+/* Wait until the connection FIFO has room for one more event. fd_fifo_post() would block on a full
+ * bounded FIFO (cc_incoming) with nobody left to consume it once fd_cnx_destroy() joins the reader;
+ * waiting here instead lets fd_usrsctp_close() wake us (closing + idle broadcast). It polls only
+ * while the FIFO is full. Returns ECANCELED once the connection is closing. */
+static int fd_usrsctp_wait_room(struct fd_usrsctp_cbctx *ctx, struct fifo *queue)
+{
+	int ret = 0;
+
+	pthread_mutex_lock(&ctx->lock);
+	for (;;) {
+		int count = 0, limit = 0;
+		struct timespec ts;
+
+		if (ctx->closing) {
+			ret = ECANCELED;
+			break;
+		}
+		CHECK_FCT_DO(ret = fd_fifo_getstats(queue, &count, &limit, NULL, NULL, NULL, NULL, NULL), break);
+		if (!limit || count < limit)
+			break;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 100 * 1000 * 1000;
+		if (ts.tv_nsec >= 1000000000) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000;
+		}
+		pthread_cond_timedwait(&ctx->idle, &ctx->lock, &ts);
+	}
+	pthread_mutex_unlock(&ctx->lock);
+	return ret;
+}
+
+/* fd_event_send() for the receive path: never blocks on a full FIFO (see fd_usrsctp_wait_room). */
+static int fd_usrsctp_post(struct fd_usrsctp_cbctx *ctx, struct cnxctx *conn,
+                           int code, size_t size, void *data)
+{
+	struct fifo *queue = fd_cnx_target_queue(conn);
+	struct fd_event *ev;
+	int ret;
+
+	ret = fd_usrsctp_wait_room(ctx, queue);
+	if (ret)
+		return ret;
+	CHECK_MALLOC(ev = malloc(sizeof(*ev)));
+	ev->code = code;
+	ev->size = size;
+	ev->data = data;
+	ret = fd_fifo_post_noblock(queue, (void **)&ev);
+	if (ret)
+		free(ev);
+	return ret;
+}
+
+/* fd_cnx_markerror() for the receive path, posting the error with fd_usrsctp_post(). */
+static void fd_usrsctp_markerror(struct fd_usrsctp_cbctx *ctx, struct cnxctx *conn)
+{
+	fd_cnx_addstate(conn, CC_STATUS_ERROR);
+	if (!fd_cnx_teststate(conn, CC_STATUS_CLOSING | CC_STATUS_SIGNALED) &&
+	    fd_usrsctp_post(ctx, conn, FDEVP_CNX_ERROR, 0, NULL) == 0)
+		fd_cnx_addstate(conn, CC_STATUS_SIGNALED);
+}
+
 
 
 
@@ -139,9 +202,21 @@ static int fd_usrsctp_handle_message(struct fd_usrsctp_cbctx *ctx,
 	int event = 0;
 	int ret = 0;
 
+	if (!data && datalen) {
+		LOG_E("[usrsctp] handle_message: no data for %zu bytes", datalen);
+		return 1;
+	}
 	if (!fd_usrsctp_cbctx_acquire(ctx, &conn)) {
 		free(data);
 		LOG_D("[usrsctp] handle_message: connection closed");
+		return 1;
+	}
+	/* Once the connection is in error nothing more is delivered, as with the kernel receiver
+	 * thread that stops at the first error. This also keeps the tail of a dropped oversized
+	 * message from being delivered as a message of its own. */
+	if (fd_cnx_teststate(conn, CC_STATUS_ERROR)) {
+		free(data);
+		fd_usrsctp_cbctx_release(ctx);
 		return 1;
 	}
 
@@ -175,11 +250,11 @@ static int fd_usrsctp_handle_message(struct fd_usrsctp_cbctx *ctx,
 		      rcv.rcv_assoc_id, rcv.rcv_sid, rcv.rcv_ssn);
 	}
 	if (datalen > FD_USRSCTP_MAX_MESSAGE - partial->length) {
+		LOG_E("[usrsctp] message too large: %zu + %zu > %u",
+		      partial->length, datalen, FD_USRSCTP_MAX_MESSAGE);
 		*link = partial->next;
 		fd_usrsctp_free_partial(partial);
 		ret = EMSGSIZE;
-		LOG_E("[usrsctp] message too large: %zu + %zu > %u",
-		      partial->length, datalen, FD_USRSCTP_MAX_MESSAGE);
 		goto unlock;
 	}
 	if (partial->length + datalen > partial->capacity) {
@@ -200,8 +275,10 @@ static int fd_usrsctp_handle_message(struct fd_usrsctp_cbctx *ctx,
 		partial->buffer = new_buffer;
 		partial->capacity = capacity;
 	}
-	memcpy(partial->buffer + partial->length, data, datalen);
-	partial->length += datalen;
+	if (datalen) {
+		memcpy(partial->buffer + partial->length, data, datalen);
+		partial->length += datalen;
+	}
 	if (flags & MSG_EOR) {
 		*link = partial->next;
 		complete = partial->buffer;
@@ -228,7 +305,9 @@ unlock:
 					event = FDEVP_CNX_EP_CHANGE;
 					break;
 				case SCTP_SHUTDOWN_EVENT:
-					event = FDEVP_CNX_SHUTDOWN;
+					/* Ignored, as by the kernel receiver: EOF follows and reports
+					 * the loss. fd_cnx_receive() does not know FDEVP_CNX_SHUTDOWN. */
+					event = 0;
 					break;
 				case SCTP_ASSOC_CHANGE:
 					event = FDEVP_CNX_EP_CHANGE;
@@ -239,9 +318,9 @@ unlock:
 					break;
 				}
 				if (event == FDEVP_CNX_ERROR)
-					fd_cnx_markerror(conn);
-				else
-					ret = fd_event_send(fd_cnx_target_queue(conn), event, 0, NULL);
+					fd_usrsctp_markerror(ctx, conn);
+				else if (event)
+					ret = fd_usrsctp_post(ctx, conn, event, 0, NULL);
 			}
 			free(complete);
 		} else if (fd_cnx_teststate(conn, CC_STATUS_TLS)) {
@@ -294,8 +373,8 @@ unlock:
 						rcv_data.length = complete_len;
 						rcv_data.buffer = buffer;
 						fd_hook_call(HOOK_DATA_RECEIVED, NULL, NULL, &rcv_data, pmdl);
-						ret = fd_event_send(fd_cnx_target_queue(conn), FDEVP_CNX_MSG_RECV,
-						                    complete_len, buffer);
+						ret = fd_usrsctp_post(ctx, conn, FDEVP_CNX_MSG_RECV,
+						                      complete_len, buffer);
 						if (ret) {
 							pthread_mutex_destroy(&pmdl->lock);
 							free(buffer);
@@ -306,10 +385,12 @@ unlock:
 			free(complete);
 		}
 	}
-	if (ret) {
+	if (ret == ECANCELED) {
+		LOG_D("[usrsctp] connection closing, message dropped");
+	} else if (ret) {
 		LOG_E("usrsctp receive callback failed: %s", strerror(ret));
 		if (conn->cc_transport.endpoint.usrsctp == sock)
-			fd_cnx_markerror(conn);
+			fd_usrsctp_markerror(ctx, conn);
 	}
 
 	fd_usrsctp_cbctx_release(ctx);
@@ -357,7 +438,7 @@ static void *fd_usrsctp_reader(void *arg)
 		struct cnxctx *live = NULL;
 		if (fd_usrsctp_cbctx_acquire(ctx, &live)) {
 			LOG_D("[usrsctp] marking connection as error");
-			fd_cnx_markerror(live);
+			fd_usrsctp_markerror(ctx, live);
 			fd_usrsctp_cbctx_release(ctx);
 		}
 	}
@@ -372,11 +453,32 @@ static int fd_usrsctp_initialized = 0;
 static pthread_mutex_t fd_usrsctp_counter_lock = PTHREAD_MUTEX_INITIALIZER;
 static int fd_usrsctp_live_sockets = 0;
 
+/* Route bundled usrsctp diagnostics through freeDiameter's logger. */
+static void fd_usrsctp_debug_printf(const char *format, ...)
+{
+	char message[1024];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(message, sizeof(message), format, ap);
+	va_end(ap);
+	LOG_D("[usrsctp-stack] %s", message);
+}
+
 /* usrsctp keeps process-wide state: initialise it once, before the first socket. */
 static void fd_usrsctp_global_init(void)
 {
 	LOG_N("[usrsctp] initializing library");
-	usrsctp_init(0, NULL, NULL);
+	usrsctp_init(0, NULL, fd_usrsctp_debug_printf);
+#ifdef SCTP_DEBUG
+	/* Enable bundled SCTP state-machine diagnostics while investigating associations. */
+	if (usrsctp_sysctl_set_sctp_debug_on(SCTP_DEBUG_ALL) != 0)
+		LOG_E("[usrsctp] could not enable SCTP stack diagnostics");
+	else
+		LOG_N("[usrsctp] SCTP stack diagnostics enabled");
+#else
+	LOG_N("[usrsctp] bundled SCTP_DEBUG is not enabled; stack diagnostics unavailable");
+#endif
 	fd_usrsctp_initialized = 1;
 	LOG_N("[usrsctp] library initialized");
 }
@@ -639,19 +741,37 @@ static int fd_usrsctp_listen(struct cnxctx *conn, int backlog)
     return 0;
 }
 
-static void fd_usrsctp_unlock_cleanup(void *arg)
+/* Cancellation cleanup of fd_usrsctp_accept_wait(): ctx->lock is held. */
+static void fd_usrsctp_accept_cleanup(void *arg)
 {
-	pthread_mutex_unlock(arg);
+	struct fd_usrsctp_cbctx *ctx = arg;
+
+	if (--ctx->callback_refs == 0)
+		pthread_cond_broadcast(&ctx->idle);
+	pthread_mutex_unlock(&ctx->lock);
 }
 
-/* Accept one association; blocks until there is one. This is a cancellation point. */
+/* Accept one association; blocks until there is one. This is a cancellation point.
+ * A callback reference is held while the listener socket and ctx are in use, so that
+ * fd_usrsctp_close() from another thread waits before closing the socket and freeing ctx. */
 static struct socket *fd_usrsctp_accept_wait(struct fd_usrsctp_cbctx *ctx,
                                              struct socket *listener,
                                              struct sockaddr *addr,
                                              socklen_t *addrlen)
 {
+	struct socket *new_socket = NULL;
+	int err = 0;
+
+	pthread_mutex_lock(&ctx->lock);
+	if (ctx->closing) {
+		pthread_mutex_unlock(&ctx->lock);
+		errno = EBADF;
+		return NULL;
+	}
+	ctx->callback_refs++;
+	pthread_mutex_unlock(&ctx->lock);
+
 	for (;;) {
-		struct socket *new_socket;
 		socklen_t len = *addrlen;
 		int closing;
 
@@ -663,22 +783,30 @@ static struct socket *fd_usrsctp_accept_wait(struct fd_usrsctp_cbctx *ctx,
 		new_socket = usrsctp_accept(listener, addr, &len);
 		if (new_socket) {
 			*addrlen = len;
-			return new_socket;
+			break;
 		}
-		if (errno != EWOULDBLOCK && errno != EAGAIN)
-			return NULL;
+		if (errno != EWOULDBLOCK && errno != EAGAIN) {
+			err = errno;
+			break;
+		}
 
 		pthread_mutex_lock(&ctx->lock);
-		pthread_cleanup_push(fd_usrsctp_unlock_cleanup, &ctx->lock);
+		pthread_cleanup_push(fd_usrsctp_accept_cleanup, ctx);
 		while (!ctx->accept_events && !ctx->closing)
 			pthread_cond_wait(&ctx->acceptable, &ctx->lock);
 		closing = ctx->closing;
-		pthread_cleanup_pop(1);
+		pthread_cleanup_pop(0);
+		pthread_mutex_unlock(&ctx->lock);
 		if (closing) {
-			errno = EBADF;
-			return NULL;
+			err = EBADF;
+			break;
 		}
 	}
+
+	fd_usrsctp_cbctx_release(ctx);
+	if (!new_socket)
+		errno = err ? err : EIO;
+	return new_socket;
 }
 
 static int fd_usrsctp_accept(struct cnxctx *listener, struct cnxctx *accepted)
@@ -749,6 +877,50 @@ static int fd_usrsctp_accept(struct cnxctx *listener, struct cnxctx *accepted)
     return 0;
 }
 
+/* Poll SCTP_STATUS until the association set up by usrsctp_connectx() is established. Returns
+ * ECONNREFUSED if the peer aborts or the association closes, ETIMEDOUT after CNX_TIMEOUT. */
+static int fd_usrsctp_wait_established(struct socket *sock, sctp_assoc_t assoc_id)
+{
+	struct timespec start, now;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (;;) {
+		struct sctp_status status;
+		socklen_t len = sizeof(status);
+		long elapsed;
+		int api_errno;
+
+		memset(&status, 0, sizeof(status));
+		status.sstat_assoc_id = assoc_id;
+		if (usrsctp_getsockopt(sock, IPPROTO_SCTP, SCTP_STATUS, &status, &len) < 0) {
+			api_errno = errno;
+			LOG_E("[usrsctp] SCTP_STATUS failed: sock=%p assoc_id=%u requested_size=%zu returned_size=%u errno=%d (%s)",
+			      (void *)sock, (unsigned int)assoc_id, sizeof(status),
+			      (unsigned int)len, api_errno, strerror(api_errno));
+			return api_errno ? api_errno : EIO;
+		}
+		LOG_D("[usrsctp] SCTP_STATUS: sock=%p assoc_id=%u state=%u returned_assoc_id=%u size=%u",
+		      (void *)sock, (unsigned int)assoc_id,
+		      (unsigned int)status.sstat_state,
+		      (unsigned int)status.sstat_assoc_id, (unsigned int)len);
+		if (status.sstat_state == SCTP_ESTABLISHED)
+			return 0;
+		if (status.sstat_state == SCTP_CLOSED)
+			return ECONNREFUSED;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (elapsed >= CNX_TIMEOUT * 1000) {
+			LOG_E("[usrsctp] association wait timed out: sock=%p assoc_id=%u state=%u elapsed_ms=%ld",
+			      (void *)sock, (unsigned int)assoc_id,
+			      (unsigned int)status.sstat_state, elapsed);
+			return ETIMEDOUT;
+		}
+
+		usleep(10 * 1000);
+	}
+}
+
 static int fd_usrsctp_connect(struct cnxctx *conn,
                               int no_ip6,
                               uint16_t port,
@@ -766,6 +938,10 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
     int remote_count = 0;
     int reuse = 1;
     int ret;
+    int api_errno;
+    size_t offset;
+    int address_index;
+    sctp_assoc_t assoc_id = 0;
     struct sockaddr *peer_addresses = NULL;
 
     if (!conn || !port || !remote || FD_IS_LIST_EMPTY(remote))
@@ -787,17 +963,25 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
                           NULL, NULL, 0,
                           NULL);
     if (!sock) {
-        ret = errno ? errno : EIO;
+        api_errno = errno;
+        ret = api_errno ? api_errno : EIO;
+        LOG_E("[usrsctp] socket failed: family=%d type=%d protocol=%d errno=%d (%s)",
+              family, SOCK_STREAM, IPPROTO_SCTP, api_errno, strerror(ret));
         fd_usrsctp_cbctx_free(conn->cc_usrsctp_cbctx);
         conn->cc_usrsctp_cbctx = NULL;
         return ret;
     }
+    LOG_D("[usrsctp] client socket created: sock=%p family=%d type=%d protocol=%d",
+          (void *)sock, family, SOCK_STREAM, IPPROTO_SCTP);
 
     conn->cc_transport.endpoint.usrsctp = sock;
 
     if (usrsctp_setsockopt(sock, IPPROTO_SCTP, SCTP_REUSE_PORT,
                            &reuse, sizeof(reuse)) < 0) {
-        ret = errno;
+        api_errno = errno;
+        ret = api_errno;
+        LOG_E("[usrsctp] SCTP_REUSE_PORT failed: sock=%p errno=%d (%s)",
+              (void *)sock, api_errno, strerror(api_errno));
         goto fail;
     }
 
@@ -806,7 +990,10 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
     init.sinit_max_init_timeo = CNX_TIMEOUT * 1000;
     if (usrsctp_setsockopt(sock, IPPROTO_SCTP, SCTP_INITMSG,
                            &init, sizeof(init)) < 0) {
-        ret = errno;
+        api_errno = errno;
+        ret = api_errno;
+        LOG_E("[usrsctp] SCTP_INITMSG failed: sock=%p errno=%d (%s)",
+              (void *)sock, api_errno, strerror(api_errno));
         goto fail;
     }
 
@@ -825,9 +1012,18 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
         if (local_count &&
             usrsctp_bindx(sock, (struct sockaddr *)local_addresses,
                           local_count, SCTP_BINDX_ADD_ADDR) < 0) {
-            ret = errno;
+            api_errno = errno;
+            ret = api_errno;
+            LOG_E("[usrsctp] bindx failed: sock=%p family=%d count=%d bytes=%zu errno=%d (%s)",
+                  (void *)sock, family, local_count, local_length,
+                  api_errno, strerror(api_errno));
             goto fail;
         }
+        LOG_D("[usrsctp] source bind: sock=%p family=%d count=%d bytes=%zu port=0",
+              (void *)sock, family, local_count, local_length);
+    } else {
+        LOG_D("[usrsctp] source bind skipped: sock=%p family=%d source=ANY",
+              (void *)sock, family);
     }
 
     /* Try configured, discovered, then other remote addresses, as fd_sctp_client does. */
@@ -854,11 +1050,61 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
         goto fail;
     }
 
+    LOG_D("[usrsctp] connectx addresses: sock=%p family=%d count=%d bytes=%zu",
+          (void *)sock, family, remote_count, remote_length);
+    for (offset = 0, address_index = 0; offset < remote_length; address_index++) {
+        struct sockaddr *sa = (struct sockaddr *)(remote_addresses + offset);
+        char host[NI_MAXHOST];
+        char service[NI_MAXSERV];
+        socklen_t addrlen;
+        size_t record_len;
+        int name_ret;
+
+        if (sa->sa_family == AF_INET) {
+            addrlen = sizeof(struct sockaddr_in);
+            record_len = addrlen;
+        } else if (sa->sa_family == AF_INET6) {
+            addrlen = sizeof(struct sockaddr_in6);
+            record_len = addrlen;
+        } else {
+            LOG_E("[usrsctp] connectx address[%d]: unsupported family=%d offset=%zu",
+                  address_index, sa->sa_family, offset);
+            break;
+        }
+        if (record_len > remote_length - offset) {
+            LOG_E("[usrsctp] connectx address truncated: family=%d offset=%zu record=%zu total=%zu",
+                  sa->sa_family, offset, record_len, remote_length);
+            break;
+        }
+        name_ret = getnameinfo(sa, addrlen, host, sizeof(host),
+                               service, sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV);
+        if (name_ret == 0)
+            LOG_D("[usrsctp] connectx address[%d]: sock=%p family=%d ip=%s port=%s size=%u",
+                  address_index, (void *)sock, sa->sa_family, host, service, (unsigned int)addrlen);
+        else
+            LOG_E("[usrsctp] connectx address decode failed: family=%d error=%s",
+                  sa->sa_family, gai_strerror(name_ret));
+        offset += record_len;
+    }
+
     if (usrsctp_connectx(sock, (const struct sockaddr *)remote_addresses,
-                         remote_count, NULL) < 0) {
-        ret = errno;
+                         remote_count, &assoc_id) < 0) {
+        api_errno = errno;
+        ret = api_errno;
+        LOG_E("[usrsctp] connectx failed: sock=%p family=%d count=%d bytes=%zu errno=%d (%s)",
+              (void *)sock, family, remote_count, remote_length,
+              api_errno, strerror(api_errno));
         goto fail;
     }
+    LOG_D("[usrsctp] connectx submitted: sock=%p family=%d count=%d",
+          (void *)sock, family, remote_count);
+
+    /* connectx() returns once the INIT is sent, not once the association is up: wait for the
+     * handshake, so that a refused or unanswered peer fails here as connect() does for kernel SCTP. */
+    LOG_D("[usrsctp] connectx returned association id=%u", (unsigned int)assoc_id);
+    ret = fd_usrsctp_wait_established(sock, assoc_id);
+    if (ret)
+        goto fail;
 
     /* Use the first peer address to populate the remote ID. */
     if (usrsctp_getpaddrs(sock, 0, &peer_addresses) < 0) {
@@ -889,12 +1135,17 @@ static int fd_usrsctp_connect(struct cnxctx *conn,
     return 0;
 
 fail:
+    LOG_D("[usrsctp] connect setup failed: sock=%p family=%d ret=%d (%s)",
+          (void *)sock, family, ret, strerror(ret));
     if (peer_addresses)
         usrsctp_freepaddrs(peer_addresses);
     free(local_addresses);
     free(remote_addresses);
-    if (sock)
+    if (sock) {
+        LOG_N("[usrsctp] closing failed client socket: sock=%p assoc_id=%u cause=%d (%s)",
+              (void *)sock, (unsigned int)assoc_id, ret, strerror(ret));
         usrsctp_close(sock);
+    }
     conn->cc_transport.endpoint.usrsctp = NULL;
     fd_usrsctp_cbctx_free(conn->cc_usrsctp_cbctx);
     conn->cc_usrsctp_cbctx = NULL;
@@ -1073,6 +1324,7 @@ static void fd_usrsctp_close(struct cnxctx *conn)
 		pthread_mutex_lock(&ctx->lock);
 		ctx->closing = 1;
 		pthread_cond_broadcast(&ctx->acceptable);
+		pthread_cond_broadcast(&ctx->idle);	/* reader waiting for FIFO room */
 		pthread_mutex_unlock(&ctx->lock);
 	}
 	/* No more accept upcalls into ctx once it is freed below. */
@@ -1086,6 +1338,13 @@ static void fd_usrsctp_close(struct cnxctx *conn)
 	if (ctx && ctx->reader_started &&
 	    !pthread_equal(pthread_self(), ctx->reader))
 		pthread_join(ctx->reader, NULL);
+	/* Wait for a concurrent accept (or receive callback) to leave the socket. */
+	if (ctx) {
+		pthread_mutex_lock(&ctx->lock);
+		while (ctx->callback_refs)
+			pthread_cond_wait(&ctx->idle, &ctx->lock);
+		pthread_mutex_unlock(&ctx->lock);
+	}
 	if (sock) {
 		LOG_D("[usrsctp] closing socket %p", sock);
 		usrsctp_close(sock);

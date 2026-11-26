@@ -223,6 +223,7 @@ struct cnxctx * fd_cnx_serv_sctp(uint16_t port, struct fd_list * ep_list)
 	/* Create and bind the socket using the configured SCTP backend. */
 #ifdef USE_USRSCTP
 	cnx->cc_transport.type = FD_CNX_TRANSPORT_USRSCTP;
+	cnx->cc_transport.endpoint.usrsctp = NULL;	/* not the kernel_fd -1 set by fd_cnx_init */
 	cnx->cc_transport.ops = &fd_usrsctp_ops;
 	cnx->cc_proto = IPPROTO_SCTP;
 	CHECK_FCT_DO( cnx->cc_transport.ops->create_server(cnx, cnx->cc_family, ep_list, port), goto error );
@@ -293,6 +294,7 @@ struct cnxctx * fd_cnx_serv_accept(struct cnxctx * serv)
 	if (serv->cc_transport.type == FD_CNX_TRANSPORT_USRSCTP) {
 		CHECK_MALLOC_DO(cli = fd_cnx_init(1), return NULL);
 		cli->cc_transport.type = FD_CNX_TRANSPORT_USRSCTP;
+		cli->cc_transport.endpoint.usrsctp = NULL;	/* not the kernel_fd -1 set by fd_cnx_init */
 		cli->cc_transport.ops = serv->cc_transport.ops;
 		cli->cc_family = serv->cc_family;
 		cli->cc_proto = serv->cc_proto;
@@ -462,6 +464,7 @@ struct cnxctx * fd_cnx_cli_connect_sctp(int no_ip6, uint16_t port, struct fd_lis
 #ifdef USE_USRSCTP
 		CHECK_MALLOC_DO(cnx = fd_cnx_init(1), return NULL);
 		cnx->cc_transport.type = FD_CNX_TRANSPORT_USRSCTP;
+		cnx->cc_transport.endpoint.usrsctp = NULL;	/* not the kernel_fd -1 set by fd_cnx_init */
 		cnx->cc_transport.ops = &fd_usrsctp_ops;
 		CHECK_FCT_DO(cnx->cc_transport.ops->connect(cnx, no_ip6, port, list, src_list),
 		             goto error);

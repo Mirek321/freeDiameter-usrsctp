@@ -35,7 +35,20 @@ Tests (CTest, sources in `tests/`, one executable per `test*.c`):
 
 Test binaries take `-d` (more verbose, repeatable), `-q`, `-n` (disable the 120 s alarm,
 see `TEST_TIMEOUT`), `-f <func>` / `-F <file>` (full trace for one function/file).
-Transport-relevant tests: `testcnx` (connections, TLS, SCTP streams), `testsctp`, `testpeers`.
+Transport-relevant tests: `testcnx` (legacy kernel connections/TLS/SCTP streams), `testsctp`,
+`testpeers`, and the growing `testcnx_*_usrsctp` suite (one file per scenario: big/binary/echo/
+multiple messages, disconnects, destroy-during-callback, repeat cycles, invalid input,
+close-while-receiving, streams, send/accept/close, fragments, associations). These are whitebox:
+`tests/testcnx_usrsctp.h` `#include`s `sctp_usrsctp.c` directly to reach its static internals
+(`fd_usrsctp_handle_message`, the callback context) when `USE_USRSCTP` is set, so each such
+executable interposes its own copy of `fd_usrsctp_ops` — ASan global instrumentation is disabled
+for them (`tests/CMakeLists.txt`) to avoid an ODR-violation abort. None of these tests build or
+send real Diameter messages (`struct msg`); they operate on raw byte payloads at the `cnxctx`
+level, and no test anywhere currently drives a full `fd_core_start` peer pair / request-answer
+exchange.
+`./manage.sh test usrsctp` with no test name runs only tests matching `usrsctp$`, not the full
+suite; `./manage.sh build usrsctp` and `rebuild all` also `setcap cap_net_raw+ep` every binary
+under `build-usrsctp/tests/` so they can open raw SCTP sockets without a manual step.
 Always run the test suite in **both** flavours when touching `libfdcore/cnxctx.*` or `sctp*.c`.
 
 Run the daemon: `build-kernel/freeDiameterd/freeDiameterd -c <conf>`; `doc/freediameter.conf.sample`
@@ -109,8 +122,17 @@ Known gaps:
   (`cnxctx.c`) call `fd_sctp_sendstrv` / `fd_sctp_recvmeta`, which work on the kernel fd.
 - DTLS is unsupported: `fd_tls_prepare` rejects it; TODOs in `cnxctx.c`.
 - `testcnx` in the usrsctp flavour currently hits its 120 s timeout right after the first
-  clear-text SCTP connect succeeds (cause not yet diagnosed). The legacy RFC 3436 case is
-  compiled out under `USE_USRSCTP` (`tests/testcnx.c`).
+  clear-text SCTP connect succeeds (cause not yet diagnosed). Of `tests/testcnx.c`'s RFC 3436
+  blocks, only one is excluded by the build flag (`#if !defined(USE_USRSCTP)`); the other
+  RFC 3436/DTLS blocks there are wrapped in `if (0)` behind `TODO("Enabled after DTLS
+  implementation")` and never run in either flavour.
+- The generic Diameter request/answer machinery (`fd_msg_send`, the peer's pending-request
+  table, dispatch, answer routing) touches the transport layer at exactly two points —
+  `fd_cnx_send()` and `fd_cnx_start_clear()` — both of which already have working usrsctp
+  implementations for clear-text traffic; answers are routed by Diameter peer identity
+  (`fd_msg_source_get` + `fd_peer_getbyid`), not by a stored `cnxctx` pointer, so nothing here
+  is usrsctp-specific. The real gaps are RFC 3436/DTLS (above) and the lack of any test, for
+  either transport, that exercises a real request/answer exchange through `fd_core_start`.
 
 ### Vendored `usrsctp/`
 

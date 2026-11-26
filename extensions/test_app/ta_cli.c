@@ -90,6 +90,31 @@ static void ta_cb_ans(void * data, struct msg ** msg)
 		fprintf(stderr, "no_Test-AVP ");
 		error++;
 	}
+	if (ta_conf->long_avp_id) {
+		size_t i;
+		CHECK_FCT_DO( fd_msg_search_avp ( *msg, ta_avp_long, &avp), return );
+		if (avp) {
+			CHECK_FCT_DO( fd_msg_avp_hdr( avp, &hdr ), return );
+			if (hdr->avp_value->os.len != ta_conf->long_avp_len) {
+				fprintf(stderr, "Payload: BAD length=%zu expected=%zu ",
+				        hdr->avp_value->os.len, ta_conf->long_avp_len);
+				error++;
+			} else {
+				for (i = 0; i < hdr->avp_value->os.len; i++) {
+					if (hdr->avp_value->os.data[i] != (unsigned char)i) {
+						fprintf(stderr, "Payload: BAD byte=%zu ", i);
+						error++;
+						break;
+					}
+				}
+				if (i == hdr->avp_value->os.len)
+					fprintf(stderr, "Payload: OK length=%zu ", hdr->avp_value->os.len);
+			}
+		} else {
+			fprintf(stderr, "Payload: MISSING ");
+			error++;
+		}
+	}
 	
 	/* Value of Result Code */
 	CHECK_FCT_DO( fd_msg_search_avp ( *msg, ta_res_code, &avp), return );

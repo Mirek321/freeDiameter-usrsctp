@@ -6,7 +6,7 @@
 
 #include <cnxctx.h>
 
-#define TEST_SCTP_PORT 3870
+#define TEST_SCTP_PORT 3884
 static const unsigned char test_message[] = {
 	0x00, 0x01, 0xff, 0x00, 0x7f, 0x80, 0x00, 0x42
 };

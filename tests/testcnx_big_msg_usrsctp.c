@@ -6,7 +6,7 @@
 
 #include <cnxctx.h>
 
-#define TEST_SCTP_PORT		3869
+#define TEST_SCTP_PORT		3881
 #define TEST_MESSAGE_SIZE	(16 * 1024)
 
 static unsigned char test_message[TEST_MESSAGE_SIZE];
@@ -53,6 +53,7 @@ int main(int argc, char *argv[])
 	size_t received_len;
 
 	INIT_FD();
+	fill_test_message();
 
 	/* Keep this test independent from the default Diameter and SCTP ports. */
 	fd_g_config->cnf_flags.no_ip6 = 1;

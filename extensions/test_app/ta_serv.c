@@ -73,6 +73,12 @@ static int ta_tr_cb( struct msg ** msg, struct avp * avp, struct session * sess,
 		} else {
 			fprintf(stderr, "no_Origin-Host");
 		}
+		CHECK_FCT( fd_msg_search_avp ( *msg, ta_avp, &a) );
+		if (a) {
+			struct avp_hdr * hdr;
+			CHECK_FCT( fd_msg_avp_hdr( a, &hdr ) );
+			fprintf(stderr, ", nonce=%x", (unsigned int)hdr->avp_value->i32);
+		}
 		fprintf(stderr, ", replying...\n");
 	}
 	

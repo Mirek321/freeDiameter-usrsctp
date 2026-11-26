@@ -11,7 +11,8 @@ build_one() {
 
     cmake -S "$ROOT_DIR" -B "$build_dir" \
         -DUSE_USRSCTP="$use_usrsctp" \
-        -DBUILD_TESTING=ON
+        -DBUILD_TESTING=ON \
+        -DBUILD_TEST_APP=ON
 
     cmake --build "$build_dir" -j"$JOBS"
 }
@@ -28,6 +29,29 @@ test_one() {
         ctest --test-dir "$build_dir" --output-on-failure --verbose -R "usrsctp$"
     else
         ctest --test-dir "$build_dir" --output-on-failure --verbose
+    fi
+}
+
+integration_one() {
+    local name="$1"
+    local stress_count="${2:-}"
+    local build_dir="${ROOT_DIR}/build-${name}"
+
+    if [ "$name" != "usrsctp" ]; then
+        echo "Integration tests are available only for the usrsctp build."
+        exit 1
+    fi
+
+    if [ ! -x "$build_dir/freeDiameterd/freeDiameterd" ]; then
+        echo "Missing daemon: $build_dir/freeDiameterd/freeDiameterd"
+        echo "Build first with: $0 build usrsctp"
+        exit 1
+    fi
+
+    if [ -n "$stress_count" ]; then
+        FD_BUILD_DIR="$build_dir" bash "$ROOT_DIR/tests/integration/run-all.sh" --integration-only "$stress_count"
+    else
+        FD_BUILD_DIR="$build_dir" bash "$ROOT_DIR/tests/integration/run-all.sh" --integration-only
     fi
 }
 
@@ -96,6 +120,9 @@ case "$action:$name" in
     test:usrsctp)
         test_one usrsctp ON "$test_name"
         ;;
+    integration:usrsctp)
+        integration_one usrsctp "$test_name"
+        ;;
     *)
         echo "Usage:"
         echo "  $0 build kernel"
@@ -105,6 +132,7 @@ case "$action:$name" in
         echo "  $0 rebuild all"
         echo "  $0 test kernel [test_name]"
         echo "  $0 test usrsctp [test_name]"
+        echo "  $0 integration usrsctp [stress_count]"
         exit 1
         ;;
 esac
